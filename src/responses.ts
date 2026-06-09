@@ -27,6 +27,7 @@ import {
   isToolCallResponse,
   isContentWithToolCallsResponse,
   isErrorResponse,
+  isRawStreamResponse,
   serializeErrorResponse,
   flattenHeaders,
   getTestId,
@@ -38,8 +39,8 @@ import {
   strictNoMatchMessage,
   strictNoMatchLogLine,
 } from "./helpers.js";
-import { matchFixtureDiagnostic, recordMatchOptions } from "./router.js";
-import { writeErrorResponse, delay, calculateDelay } from "./sse-writer.js";
+import { matchFixture, matchFixtureDiagnostic, recordMatchOptions } from "./router.js";
+import { writeErrorResponse, writeRawSSEStream, delay, calculateDelay } from "./sse-writer.js";
 import { createInterruptionSignal } from "./interruption.js";
 import type { RecordedTimings } from "./types.js";
 import type { Journal } from "./journal.js";
@@ -244,6 +245,16 @@ export function responsesToCompletionRequest(req: ResponsesRequest): ChatComplet
   };
 }
 
+function responsesJournalBody(
+  req: ResponsesRequest,
+  completionReq: ChatCompletionRequest,
+): ChatCompletionRequest & { _responsesRequest: ResponsesRequest } {
+  return {
+    ...completionReq,
+    _responsesRequest: req,
+  };
+}
+
 // ─── Response building: fixture → Responses API format ──────────────────────
 
 function responsesStatus(finishReason: string | undefined, defaultStatus: string): string {
@@ -285,6 +296,16 @@ export interface ResponsesSSEEvent {
   [key: string]: unknown;
 }
 
+function withSequenceNumbers(events: ResponsesSSEEvent[]): ResponsesSSEEvent[] {
+  let sequenceNumber = 1;
+  return events.map((event) => {
+    if (event.type === "error" || event.type === "keepalive") {
+      return event;
+    }
+    return { ...event, sequence_number: sequenceNumber++ };
+  });
+}
+
 export function buildTextStreamEvents(
   content: string,
   model: string,
@@ -321,7 +342,7 @@ export function buildTextStreamEvents(
     },
   });
 
-  return events;
+  return withSequenceNumbers(events);
 }
 
 export function buildToolCallStreamEvents(
@@ -415,7 +436,7 @@ export function buildToolCallStreamEvents(
     },
   });
 
-  return events;
+  return withSequenceNumbers(events);
 }
 
 function buildReasoningStreamEvents(
@@ -481,7 +502,7 @@ function buildReasoningStreamEvents(
     },
   });
 
-  return events;
+  return withSequenceNumbers(events);
 }
 
 function buildWebSearchStreamEvents(
@@ -912,7 +933,7 @@ export function buildContentWithToolCallsStreamEvents(
     },
   });
 
-  return events;
+  return withSequenceNumbers(events);
 }
 
 function buildFunctionCallOutputItem(tc: { name: string; arguments: string; id?: string }): object {
@@ -1082,6 +1103,7 @@ export async function handleResponses(
 
   // Convert to ChatCompletionRequest for fixture matching
   const completionReq = responsesToCompletionRequest(responsesReq);
+  const journalBody = responsesJournalBody(responsesReq, completionReq);
   completionReq._endpointType = "chat";
   completionReq._context = getContext(req);
 
@@ -1119,7 +1141,7 @@ export async function handleResponses(
         method: req.method ?? "POST",
         path: req.url ?? "/v1/responses",
         headers: flattenHeaders(req.headers),
-        body: completionReq,
+        body: journalBody,
       },
       fixture ? "fixture" : "proxy",
       defaults.registry,
@@ -1144,7 +1166,7 @@ export async function handleResponses(
         method: req.method ?? "POST",
         path: req.url ?? "/v1/responses",
         headers: flattenHeaders(req.headers),
-        body: completionReq,
+        body: journalBody,
         response: {
           status: strictStatus,
           fixture: null,
@@ -1181,7 +1203,7 @@ export async function handleResponses(
           method: req.method ?? "POST",
           path: req.url ?? "/v1/responses",
           headers: flattenHeaders(req.headers),
-          body: completionReq,
+          body: journalBody,
           response: { status: res.statusCode ?? 200, fixture: null, source: "proxy" },
         });
         return;
@@ -1191,7 +1213,7 @@ export async function handleResponses(
       method: req.method ?? "POST",
       path: req.url ?? "/v1/responses",
       headers: flattenHeaders(req.headers),
-      body: completionReq,
+      body: journalBody,
       response: {
         status: 404,
         fixture: null,
@@ -1218,6 +1240,47 @@ export async function handleResponses(
   const fixtureTimings = fixture.recordedTimings;
   const effectiveReplaySpeed = fixture.replaySpeed ?? defaults.replaySpeed;
 
+  // Verbatim raw stream program (forward-compat / hostile wire fidelity).
+  if (isRawStreamResponse(response)) {
+    const journalEntry = journal.add({
+      method: req.method ?? "POST",
+      path: req.url ?? "/v1/responses",
+      headers: flattenHeaders(req.headers),
+      body: journalBody,
+      response: { status: 200, fixture },
+    });
+    if (responsesReq.stream !== true) {
+      writeErrorResponse(
+        res,
+        400,
+        JSON.stringify({
+          error: {
+            message: "rawStream fixtures require stream: true",
+            type: "invalid_request_error",
+            code: "raw_stream_requires_stream",
+          },
+        }),
+      );
+      return;
+    }
+    const interruption = createInterruptionSignal(fixture);
+    const completed = await writeRawSSEStream(res, response.rawStream, {
+      latency,
+      streamingProfile: fixture.streamingProfile,
+      recordedTimings: fixtureTimings,
+      replaySpeed: effectiveReplaySpeed,
+      signal: interruption?.signal,
+      onChunkSent: interruption?.tick,
+    });
+    if (!completed) {
+      if (!res.writableEnded) res.destroy();
+      journalEntry.response.interrupted = true;
+      journalEntry.response.interruptReason = interruption?.reason();
+    }
+    interruption?.cleanup();
+    return;
+  }
+
   // Error response
   if (isErrorResponse(response)) {
     const status = response.status ?? 500;
@@ -1225,7 +1288,7 @@ export async function handleResponses(
       method: req.method ?? "POST",
       path: req.url ?? "/v1/responses",
       headers: flattenHeaders(req.headers),
-      body: completionReq,
+      body: journalBody,
       response: { status, fixture },
     });
     writeErrorResponse(res, status, serializeErrorResponse(response), {
@@ -1249,7 +1312,7 @@ export async function handleResponses(
       method: req.method ?? "POST",
       path: req.url ?? "/v1/responses",
       headers: flattenHeaders(req.headers),
-      body: completionReq,
+      body: journalBody,
       response: { status: 200, fixture },
     });
     if (responsesReq.stream !== true) {
@@ -1309,7 +1372,7 @@ export async function handleResponses(
       method: req.method ?? "POST",
       path: req.url ?? "/v1/responses",
       headers: flattenHeaders(req.headers),
-      body: completionReq,
+      body: journalBody,
       response: { status: 200, fixture },
     });
     if (responsesReq.stream !== true) {
@@ -1365,7 +1428,7 @@ export async function handleResponses(
       method: req.method ?? "POST",
       path: req.url ?? "/v1/responses",
       headers: flattenHeaders(req.headers),
-      body: completionReq,
+      body: journalBody,
       response: { status: 200, fixture },
     });
     if (responsesReq.stream !== true) {
@@ -1411,7 +1474,7 @@ export async function handleResponses(
     method: req.method ?? "POST",
     path: req.url ?? "/v1/responses",
     headers: flattenHeaders(req.headers),
-    body: completionReq,
+    body: journalBody,
     response: { status: 500, fixture },
   });
   writeErrorResponse(
@@ -1421,4 +1484,107 @@ export async function handleResponses(
       error: { message: "Fixture response did not match any known type", type: "server_error" },
     }),
   );
+}
+
+/**
+ * `GET /v1/responses/{id}` — the resume-by-retrieve route. With
+ * `?stream=true&starting_after=N` a real OpenAI background response re-streams
+ * the events after sequence `N`. The replayed suffix is fixture-driven (a
+ * `rawStream` fixture matched on `endpoint: "responses-retrieve"`) so the caller
+ * owns the exact resumed bytes — both a faithful continuation and a hostile
+ * replay-drift suffix that must fail closed.
+ */
+export async function handleResponsesRetrieve(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  fixtures: Fixture[],
+  journal: Journal,
+  defaults: HandlerDefaults,
+  setCorsHeaders: (res: http.ServerResponse) => void,
+): Promise<void> {
+  setCorsHeaders(res);
+
+  const url = req.url ?? "/v1/responses";
+  const retrieveReq: ChatCompletionRequest = {
+    model: "",
+    messages: [],
+    _endpointType: "responses-retrieve",
+    _context: getContext(req),
+  };
+
+  const testId = getTestId(req);
+  const fixture = matchFixture(
+    fixtures,
+    retrieveReq,
+    journal.getFixtureMatchCountsForTest(testId),
+    defaults.requestTransform,
+  );
+
+  if (!fixture) {
+    journal.add({
+      method: req.method ?? "GET",
+      path: url,
+      headers: flattenHeaders(req.headers),
+      body: null,
+      response: { status: 404, fixture: null },
+    });
+    writeErrorResponse(
+      res,
+      404,
+      JSON.stringify({
+        error: {
+          message: "No retrieve fixture matched",
+          type: "invalid_request_error",
+          code: "no_fixture_match",
+        },
+      }),
+    );
+    return;
+  }
+  journal.incrementFixtureMatchCount(fixture, fixtures, testId);
+
+  const response = await resolveResponse(fixture, retrieveReq);
+  if (!isRawStreamResponse(response)) {
+    journal.add({
+      method: req.method ?? "GET",
+      path: url,
+      headers: flattenHeaders(req.headers),
+      body: null,
+      response: { status: 500, fixture },
+    });
+    writeErrorResponse(
+      res,
+      500,
+      JSON.stringify({
+        error: {
+          message: "responses-retrieve fixtures must carry a rawStream",
+          type: "server_error",
+        },
+      }),
+    );
+    return;
+  }
+
+  const journalEntry = journal.add({
+    method: req.method ?? "GET",
+    path: url,
+    headers: flattenHeaders(req.headers),
+    body: null,
+    response: { status: 200, fixture },
+  });
+  const interruption = createInterruptionSignal(fixture);
+  const completed = await writeRawSSEStream(res, response.rawStream, {
+    latency: fixture.latency ?? defaults.latency,
+    streamingProfile: fixture.streamingProfile,
+    recordedTimings: fixture.recordedTimings,
+    replaySpeed: fixture.replaySpeed ?? defaults.replaySpeed,
+    signal: interruption?.signal,
+    onChunkSent: interruption?.tick,
+  });
+  if (!completed) {
+    if (!res.writableEnded) res.destroy();
+    journalEntry.response.interrupted = true;
+    journalEntry.response.interruptReason = interruption?.reason();
+  }
+  interruption?.cleanup();
 }

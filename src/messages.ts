@@ -28,6 +28,7 @@ import {
   isContentWithToolCallsResponse,
   isErrorResponse,
   resolveFixtureBlocks,
+  isRawStreamResponse,
   flattenHeaders,
   getTestId,
   resolveResponse,
@@ -40,7 +41,7 @@ import {
   strictNoMatchLogLine,
 } from "./helpers.js";
 import { matchFixtureDiagnostic, recordMatchOptions } from "./router.js";
-import { writeErrorResponse, delay, calculateDelay } from "./sse-writer.js";
+import { writeErrorResponse, writeRawSSEStream, delay, calculateDelay } from "./sse-writer.js";
 import { createInterruptionSignal } from "./interruption.js";
 import type { Journal } from "./journal.js";
 import type { Logger } from "./logger.js";
@@ -1398,6 +1399,47 @@ export async function handleMessages(
   const response = await resolveResponse(fixture, completionReq);
   const latency = fixture.latency ?? defaults.latency;
   const chunkSize = Math.max(1, fixture.chunkSize ?? defaults.chunkSize);
+
+  // Verbatim raw stream program (forward-compat / hostile wire fidelity).
+  if (isRawStreamResponse(response)) {
+    const journalEntry = journal.add({
+      method: req.method ?? "POST",
+      path: req.url ?? "/v1/messages",
+      headers: flattenHeaders(req.headers),
+      body: completionReq,
+      response: { status: 200, fixture },
+    });
+    if (claudeReq.stream !== true) {
+      writeErrorResponse(
+        res,
+        400,
+        JSON.stringify({
+          type: "error",
+          error: {
+            type: "invalid_request_error",
+            message: "rawStream fixtures require stream: true",
+          },
+        }),
+      );
+      return;
+    }
+    const interruption = createInterruptionSignal(fixture);
+    const completed = await writeRawSSEStream(res, response.rawStream, {
+      latency,
+      streamingProfile: fixture.streamingProfile,
+      recordedTimings: fixture.recordedTimings,
+      replaySpeed: fixture.replaySpeed ?? defaults.replaySpeed,
+      signal: interruption?.signal,
+      onChunkSent: interruption?.tick,
+    });
+    if (!completed) {
+      if (!res.writableEnded) res.destroy();
+      journalEntry.response.interrupted = true;
+      journalEntry.response.interruptReason = interruption?.reason();
+    }
+    interruption?.cleanup();
+    return;
+  }
 
   // Error response
   if (isErrorResponse(response)) {

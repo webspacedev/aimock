@@ -11,7 +11,7 @@ import type {
 import { Journal } from "./journal.js";
 import { matchFixtureDiagnostic, recordMatchOptions } from "./router.js";
 import { validateFixtures, entryToFixture } from "./fixture-loader.js";
-import { writeSSEStream, writeErrorResponse } from "./sse-writer.js";
+import { writeSSEStream, writeRawSSEStream, writeErrorResponse } from "./sse-writer.js";
 import { createInterruptionSignal } from "./interruption.js";
 import {
   buildTextChunks,
@@ -28,6 +28,7 @@ import {
   isToolCallResponse,
   isContentWithToolCallsResponse,
   isErrorResponse,
+  isRawStreamResponse,
   serializeErrorResponse,
   isAudioResponse,
   flattenHeaders,
@@ -41,7 +42,7 @@ import {
   strictNoMatchLogLine,
   getContext,
 } from "./helpers.js";
-import { handleResponses } from "./responses.js";
+import { handleResponses, handleResponsesRetrieve } from "./responses.js";
 import { handleMessages } from "./messages.js";
 import { handleGemini } from "./gemini.js";
 import { handleGeminiEmbedContent } from "./gemini-embeddings.js";
@@ -784,6 +785,47 @@ async function handleCompletions(
   const latency = fixture.latency ?? defaults.latency;
   const chunkSize = Math.max(1, fixture.chunkSize ?? defaults.chunkSize);
   const includeUsage = body.stream === true && body.stream_options?.include_usage === true;
+
+  // Verbatim raw stream program (forward-compat / hostile wire fidelity).
+  if (isRawStreamResponse(response)) {
+    const journalEntry = journal.add({
+      method: req.method ?? "POST",
+      path: req.url ?? COMPLETIONS_PATH,
+      headers: flattenHeaders(req.headers),
+      body,
+      response: { status: 200, fixture },
+    });
+    if (body.stream !== true) {
+      writeErrorResponse(
+        res,
+        400,
+        JSON.stringify({
+          error: {
+            message: "rawStream fixtures require stream: true",
+            type: "invalid_request_error",
+            code: "raw_stream_requires_stream",
+          },
+        }),
+      );
+      return;
+    }
+    const interruption = createInterruptionSignal(fixture);
+    const completed = await writeRawSSEStream(res, response.rawStream, {
+      latency,
+      streamingProfile: fixture.streamingProfile,
+      recordedTimings: fixture.recordedTimings,
+      replaySpeed: fixture.replaySpeed ?? defaults.replaySpeed,
+      signal: interruption?.signal,
+      onChunkSent: interruption?.tick,
+    });
+    if (!completed) {
+      if (!res.writableEnded) res.destroy();
+      journalEntry.response.interrupted = true;
+      journalEntry.response.interruptReason = interruption?.reason();
+    }
+    interruption?.cleanup();
+    return;
+  }
 
   // Error response
   if (isErrorResponse(response)) {
@@ -1716,6 +1758,30 @@ export async function createServer(
       try {
         const raw = await readBody(req);
         await handleResponses(req, res, raw, fixtures, journal, defaults, setCorsHeaders);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : "Internal error";
+        if (!res.headersSent) {
+          writeErrorResponse(
+            res,
+            500,
+            JSON.stringify({ error: { message: msg, type: "server_error" } }),
+          );
+        } else if (!res.writableEnded) {
+          try {
+            res.write(`event: error\ndata: ${JSON.stringify({ error: { message: msg } })}\n\n`);
+            res.end();
+          } catch (writeErr) {
+            logger.debug("Failed to write error recovery response:", writeErr);
+          }
+        }
+      }
+      return;
+    }
+
+    // GET /v1/responses/{id} — OpenAI Responses retrieve / resume-by-stream
+    if (pathname.startsWith(`${RESPONSES_PATH}/`) && req.method === "GET") {
+      try {
+        await handleResponsesRetrieve(req, res, fixtures, journal, defaults, setCorsHeaders);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : "Internal error";
         if (!res.headersSent) {

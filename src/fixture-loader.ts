@@ -19,6 +19,7 @@ import {
   isTranscriptionResponse,
   isVideoResponse,
   isJSONResponse,
+  isRawStreamResponse,
 } from "./helpers.js";
 import type { Logger } from "./logger.js";
 
@@ -456,13 +457,14 @@ export function validateFixtures(fixtures: Fixture[]): ValidationResult[] {
         !isAudioResponse(response) &&
         !isTranscriptionResponse(response) &&
         !isVideoResponse(response) &&
-        !isJSONResponse(response)
+        !isJSONResponse(response) &&
+        !isRawStreamResponse(response)
       ) {
         results.push({
           severity: "error",
           fixtureIndex: i,
           message:
-            "response is not a recognized type (must have content, toolCalls, error, embedding, image, audio, transcription, video, or json)",
+            "response is not a recognized type (must have content, toolCalls, error, embedding, image, audio, transcription, video, json, or rawStream)",
         });
       }
 

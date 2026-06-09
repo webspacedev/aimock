@@ -133,6 +133,12 @@ describe("WebSocket /v1/responses", () => {
     expect(types).toContain("response.output_item.done");
     expect(types[types.length - 1]).toBe("response.completed");
 
+    const numbered = events.filter((e) => e.type !== "error");
+    expect(numbered.every((e) => typeof e.sequence_number === "number")).toBe(true);
+    expect(numbered.map((e) => e.sequence_number)).toEqual(
+      Array.from({ length: numbered.length }, (_, index) => index + 1),
+    );
+
     // Verify text deltas reconstruct to "Hi there!"
     const deltas = events.filter((e) => e.type === "response.output_text.delta");
     const fullText = deltas.map((d) => d.delta).join("");
@@ -160,6 +166,12 @@ describe("WebSocket /v1/responses", () => {
     expect(types).toContain("response.function_call_arguments.done");
     expect(types).toContain("response.output_item.done");
     expect(types[types.length - 1]).toBe("response.completed");
+
+    const numbered = events.filter((e) => e.type !== "error");
+    expect(numbered.every((e) => typeof e.sequence_number === "number")).toBe(true);
+    expect(numbered.map((e) => e.sequence_number)).toEqual(
+      Array.from({ length: numbered.length }, (_, index) => index + 1),
+    );
 
     // Verify argument deltas reconstruct to '{"city":"NYC"}'
     const argDeltas = events.filter((e) => e.type === "response.function_call_arguments.delta");

@@ -19,6 +19,7 @@ import type {
   TranscriptionResponse,
   VideoResponse,
   RawJSONResponse,
+  RawStreamResponse,
   SSEChunk,
   ToolCall,
   FixtureBlock,
@@ -479,6 +480,10 @@ export function isVideoResponse(r: FixtureResponse): r is VideoResponse {
 
 export function isJSONResponse(r: FixtureResponse): r is RawJSONResponse {
   return "json" in r && (r as RawJSONResponse).json !== undefined;
+}
+
+export function isRawStreamResponse(r: FixtureResponse): r is RawStreamResponse {
+  return "rawStream" in r && Array.isArray((r as RawStreamResponse).rawStream);
 }
 
 export function extractOverrides(

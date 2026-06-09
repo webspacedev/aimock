@@ -114,7 +114,8 @@ export interface FixtureMatch {
     | "fal"
     | "realtime"
     | "realtime-transcription"
-    | "realtime-translation";
+    | "realtime-translation"
+    | "responses-retrieve";
   context?: string;
 }
 
@@ -327,6 +328,30 @@ export interface RawJSONResponse extends ResponseOverrides {
   billableUnits?: number;
 }
 
+/**
+ * One verbatim Server-Sent Event. `event` is the SSE `event:` line (omit for the
+ * unnamed `data:`-only frames OpenAI chat completions use; set it for the named
+ * frames Responses and Anthropic Messages use). `data` is JSON-serialized into
+ * the `data:` line, unless it is already a string, in which case it is written
+ * byte-exact — so sentinel frames (`[DONE]`) and intentionally malformed or
+ * forward-incompatible payloads reach the client without any shape coercion.
+ */
+export interface RawStreamEvent {
+  event?: string;
+  data: unknown;
+}
+
+/**
+ * Verbatim SSE program. The handler emits exactly these events on the stream and
+ * applies no provider-shape coercion: the caller owns the wire bytes. This is the
+ * one fixture shape that can express forward-compat (additive/unknown fields) and
+ * hostile (unknown event, regressing sequence number, malformed frame) wire that
+ * the structured builders cannot. Streaming only — requires `stream: true`.
+ */
+export interface RawStreamResponse extends ResponseOverrides {
+  rawStream: RawStreamEvent[];
+}
+
 export type FixtureResponse =
   | TextResponse
   | ToolCallResponse
@@ -337,7 +362,8 @@ export type FixtureResponse =
   | AudioResponse
   | TranscriptionResponse
   | VideoResponse
-  | RawJSONResponse;
+  | RawJSONResponse
+  | RawStreamResponse;
 
 // GA Realtime session types
 
@@ -524,7 +550,8 @@ export type FixtureFileResponse =
   | AudioResponse
   | TranscriptionResponse
   | VideoResponse
-  | RawJSONResponse;
+  | RawJSONResponse
+  | RawStreamResponse;
 
 export interface FixtureFile {
   fixtures: FixtureFileEntry[];
@@ -561,7 +588,8 @@ export interface FixtureFileEntry {
       | "fal"
       | "realtime"
       | "realtime-transcription"
-      | "realtime-translation";
+      | "realtime-translation"
+      | "responses-retrieve";
     context?: string;
     // predicate not supported in JSON files
   };

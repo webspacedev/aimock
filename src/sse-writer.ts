@@ -1,5 +1,5 @@
 import type * as http from "node:http";
-import type { SSEChunk, StreamingProfile, RecordedTimings } from "./types.js";
+import type { SSEChunk, StreamingProfile, RecordedTimings, RawStreamEvent } from "./types.js";
 
 export function delay(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
@@ -78,6 +78,26 @@ export function calculateDelay(
   return speed > 0 ? delayMs / speed : delayMs;
 }
 
+/**
+ * Flush already-written frames to the socket before the caller abruptly closes the
+ * connection. A truncated/disconnected stream is closed with `res.destroy()`, which
+ * discards any writes still queued in the response buffer; without this flush the committed
+ * prefix the client must observe (then the disconnect) would be lost. Awaiting a pending
+ * `drain`, then yielding one event-loop turn, lets Node hand the buffered frames to the
+ * kernel socket before the abrupt close.
+ */
+async function flushBeforeAbruptClose(
+  res: http.ServerResponse,
+  lastWriteDrained: boolean,
+): Promise<void> {
+  if (!lastWriteDrained && typeof res.once === "function") {
+    await new Promise<void>((resolve) => res.once("drain", resolve));
+  }
+  await new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+}
+
 export async function writeSSEStream(
   res: http.ServerResponse,
   chunks: SSEChunk[],
@@ -104,9 +124,12 @@ export async function writeSSEStream(
     }
     if (signal?.aborted) return false;
     if (res.writableEnded) return true;
-    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    const drained = res.write(`data: ${JSON.stringify(chunk)}\n\n`);
     onChunkSent?.();
-    if (signal?.aborted) return false;
+    if (signal?.aborted) {
+      await flushBeforeAbruptClose(res, drained);
+      return false;
+    }
     chunkIndex++;
   }
 
@@ -115,6 +138,54 @@ export async function writeSSEStream(
       res.write(`data: ${JSON.stringify(opts.usageChunk)}\n\n`);
     }
     res.write("data: [DONE]\n\n");
+    res.end();
+  }
+  return true;
+}
+
+/**
+ * Emit a verbatim SSE program. Unlike `writeSSEStream` this appends no `[DONE]`
+ * sentinel and applies no shape coercion: each event is written exactly as given
+ * (string `data` byte-exact, object `data` JSON-serialized), so a caller can
+ * reproduce forward-compat and hostile provider wire frame-for-frame. Honors the
+ * same timing and abort-signal contract as the other writers.
+ */
+export async function writeRawSSEStream(
+  res: http.ServerResponse,
+  events: RawStreamEvent[],
+  optionsOrLatency?: number | StreamOptions,
+): Promise<boolean> {
+  const opts: StreamOptions =
+    typeof optionsOrLatency === "number" ? { latency: optionsOrLatency } : (optionsOrLatency ?? {});
+  const latency = opts.latency ?? 0;
+  const profile = opts.streamingProfile;
+  const { recordedTimings, replaySpeed } = opts;
+  const signal = opts.signal;
+  const onChunkSent = opts.onChunkSent;
+
+  if (res.writableEnded) return true;
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+
+  let chunkIndex = 0;
+  for (const event of events) {
+    const chunkDelay = calculateDelay(chunkIndex, profile, latency, recordedTimings, replaySpeed);
+    if (chunkDelay > 0) await delay(chunkDelay, signal);
+    if (signal?.aborted) return false;
+    if (res.writableEnded) return true;
+    const data = typeof event.data === "string" ? event.data : JSON.stringify(event.data);
+    const namedPrefix = event.event !== undefined ? `event: ${event.event}\n` : "";
+    const drained = res.write(`${namedPrefix}data: ${data}\n\n`);
+    onChunkSent?.();
+    if (signal?.aborted) {
+      await flushBeforeAbruptClose(res, drained);
+      return false;
+    }
+    chunkIndex++;
+  }
+
+  if (!res.writableEnded) {
     res.end();
   }
   return true;

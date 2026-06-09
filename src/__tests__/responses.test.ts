@@ -454,6 +454,12 @@ describe("POST /v1/responses (streaming)", () => {
     expect(types).toContain("response.content_part.done");
     expect(types).toContain("response.output_item.done");
     expect(types[types.length - 1]).toBe("response.completed");
+
+    const numbered = events.filter((e) => e.type !== "error");
+    expect(numbered.every((e) => typeof e.sequence_number === "number")).toBe(true);
+    expect(numbered.map((e) => e.sequence_number)).toEqual(
+      Array.from({ length: numbered.length }, (_, index) => index + 1),
+    );
   });
 
   it("text deltas include item_id", async () => {
@@ -573,6 +579,12 @@ describe("POST /v1/responses (streaming)", () => {
     expect(types).toContain("response.function_call_arguments.done");
     expect(types).toContain("response.output_item.done");
     expect(types[types.length - 1]).toBe("response.completed");
+
+    const numbered = events.filter((e) => e.type !== "error");
+    expect(numbered.every((e) => typeof e.sequence_number === "number")).toBe(true);
+    expect(numbered.map((e) => e.sequence_number)).toEqual(
+      Array.from({ length: numbered.length }, (_, index) => index + 1),
+    );
   });
 
   it("tool call argument deltas include item_id", async () => {
@@ -847,12 +859,15 @@ describe("POST /v1/responses (journal)", () => {
     expect(entry!.response.fixture).toBe(errorFixture);
   });
 
-  it("journal body contains converted ChatCompletionRequest", async () => {
+  it("journal body contains converted ChatCompletionRequest and raw Responses request", async () => {
     instance = await createServer(allFixtures);
     await post(`${instance.url}/v1/responses`, {
       model: "gpt-4",
       input: [{ role: "user", content: "hello" }],
       instructions: "Be nice",
+      previous_response_id: "resp_prev",
+      reasoning: { effort: "high" },
+      text: { verbosity: "low" },
     });
 
     const entry = instance.journal.getLast();
@@ -861,6 +876,12 @@ describe("POST /v1/responses (journal)", () => {
       { role: "system", content: "Be nice" },
       { role: "user", content: "hello" },
     ]);
+    expect(entry!.body._responsesRequest).toMatchObject({
+      previous_response_id: "resp_prev",
+      reasoning: { effort: "high" },
+      text: { verbosity: "low" },
+      input: [{ role: "user", content: "hello" }],
+    });
   });
 });
 
